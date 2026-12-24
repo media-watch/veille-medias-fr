@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "0 6 * * 1"  # Chaque lundi à 6h UTC
   workflow_dispatch:       # Déclenchement manuel possible
+    inputs:
+      accepter_baisse:
+        description: "Publier même si le nombre de décisions Arcom baisse (après vérification)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -23,12 +28,21 @@ jobs:
       - name: Installer les dépendances
         run: pip install -r requirements.txt
 
-      - name: Lancer les scrapers
-        run: |
-          python scraper.py
-          python scraper_cdjm.py
+      - name: Lancer le scraper Arcom
+        id: arcom
+        env:
+          ACCEPTER_BAISSE: ${{ inputs.accepter_baisse }}
+        run: python scraper.py
 
+      # Tourne même si Arcom a échoué : les deux sources sont indépendantes
+      - name: Lancer le scraper CDJM
+        id: cdjm
+        if: ${{ !cancelled() }}
+        run: python scraper_cdjm.py
+
+      # Publie ce qui a réussi ; le job reste en échec si l'un des scrapers a échoué
       - name: Commit et push si changements
+        if: ${{ !cancelled() && (steps.arcom.outcome == 'success' || steps.cdjm.outcome == 'success') }}
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"

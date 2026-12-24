@@ -5,6 +5,7 @@ Fetches all pages from arcom.fr and updates decisions.json.
 """
 
 import json
+import os
 import re
 import time
 from datetime import date, datetime
@@ -73,6 +74,10 @@ HEADERS = {
     )
 }
 
+# One reused connection: arcom.fr sometimes resets connections opened in quick succession
+SESSION = requests.Session()
+SESSION.headers.update(HEADERS)
+
 OUTPUT_FILE = Path(__file__).parent / "decisions.json"
 
 
@@ -123,11 +128,32 @@ def parse_date(raw: str) -> str | None:
     return None
 
 
+def get_with_retry(url: str, params: dict | None = None, waits: tuple[int, ...] = (10, 30, 60)) -> requests.Response:
+    """GET with retries on transient failures (redirect loops, network errors, 429, 5xx)."""
+    for attempt in range(len(waits) + 1):
+        try:
+            resp = SESSION.get(url, params=params, timeout=30)
+            resp.raise_for_status()
+            return resp
+        except requests.RequestException as exc:
+            print(f"  ! Tentative {attempt + 1}/{len(waits) + 1} échouée : {type(exc).__name__}: {exc}")
+            if isinstance(exc, requests.TooManyRedirects) and exc.response is not None:
+                print(f"    Boucle de redirection : HTTP {exc.response.status_code} {exc.response.url}"
+                      f" → {exc.response.headers.get('Location')}")
+            permanent = (
+                isinstance(exc, requests.HTTPError)
+                and exc.response.status_code < 500
+                and exc.response.status_code != 429
+            )
+            if permanent or attempt == len(waits):
+                raise
+            time.sleep(waits[attempt])
+
+
 def fetch_page_info(url: str) -> tuple[str | None, list[str]]:
     """Fetch publication date and channel mentions from an individual decision page."""
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=30)
-        resp.raise_for_status()
+        resp = get_with_retry(url, waits=(5,))
         soup = BeautifulSoup(resp.text, "html.parser")
         pub_date = None
         for tag in soup.find_all(string=re.compile(r"Publié\s+le", re.I)):
@@ -137,15 +163,19 @@ def fetch_page_info(url: str) -> tuple[str | None, list[str]]:
                 break
         channels = detect_channels(soup.get_text())
         return pub_date, channels
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"  ! Page de décision ignorée : {url} ({type(exc).__name__})")
     return None, []
 
 
 def fetch_page(page: int = 0) -> BeautifulSoup:
-    params = {**PARAMS, "page": page}
-    resp = requests.get(BASE_URL, params=params, headers=HEADERS, timeout=30)
-    resp.raise_for_status()
+    # arcom.fr caches each listing page separately for 6 hours. Mixing cached and fresh pages
+    # drops decisions at page boundaries, so a unique parameter forces a fresh version.
+    params = {**PARAMS, "_": int(time.time())}
+    # "page=0" redirects to itself forever (since December 2026): omit it for the first page
+    if page:
+        params["page"] = page
+    resp = get_with_retry(BASE_URL, params=params)
     return BeautifulSoup(resp.text, "html.parser")
 
 
@@ -254,13 +284,14 @@ def scrape_all() -> list[dict]:
     total_pages = get_total_pages(soup0)
     print(f"  → {total_pages} page(s) detected")
 
-    all_decisions = parse_decisions(soup0)
-
+    # Fetch every listing page before the (slow) decision pages, so the listing can't shift meanwhile
+    soups = [soup0]
     for page in range(1, total_pages):
         print(f"Fetching page {page}…")
         time.sleep(1)
-        soup = fetch_page(page)
-        all_decisions.extend(parse_decisions(soup))
+        soups.append(fetch_page(page))
+
+    all_decisions = [d for soup in soups for d in parse_decisions(soup)]
 
     # Deduplicate by (date, channel, title)
     seen = set()
@@ -279,6 +310,29 @@ def scrape_all() -> list[dict]:
     return unique
 
 
+def check_no_drop(decisions: list[dict]) -> None:
+    """Abort before overwriting anything if fewer decisions were found than last time.
+
+    Known decisions that disappeared without lowering the total are only reported as a warning.
+    Set ACCEPTER_BAISSE=true to accept a legitimate drop (e.g. decision withdrawn by Arcom).
+    """
+    if not OUTPUT_FILE.exists():
+        return
+    previous = json.loads(OUTPUT_FILE.read_text(encoding="utf-8"))["decisions"]
+    found = {(d["url"], d["channel"]) for d in decisions}
+    missing = [d for d in previous if (d["url"], d["channel"]) not in found]
+    for d in missing:
+        # "::warning::" is displayed as an annotation on the GitHub Actions run page
+        print(f"::warning::Décision disparue : {d['date']} | {d['channel']} | {d['title']} | {d['url']}")
+
+    if len(decisions) < len(previous):
+        message = f"{len(decisions)} décisions trouvées contre {len(previous)} précédemment"
+        if os.environ.get("ACCEPTER_BAISSE") == "true":
+            print(f"Baisse acceptée manuellement : {message}.")
+            return
+        raise SystemExit(f"ERREUR : {message}. Données non écrasées.")
+
+
 def main():
     print("=== Arcom scraper — chaînes d'info en continu ===")
     decisions = scrape_all()
@@ -292,6 +346,8 @@ def main():
         channels[d["channel"]] += 1
     for ch, n in sorted(channels.items()):
         print(f"  {ch}: {n}")
+
+    check_no_drop(decisions)
 
     output = {
         "last_updated": date.today().isoformat(),
