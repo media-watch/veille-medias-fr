@@ -74,6 +74,10 @@ HEADERS = {
     )
 }
 
+# One reused connection: arcom.fr sometimes resets connections opened in quick succession
+SESSION = requests.Session()
+SESSION.headers.update(HEADERS)
+
 OUTPUT_FILE = Path(__file__).parent / "decisions.json"
 
 
@@ -128,8 +132,7 @@ def get_with_retry(url: str, params: dict | None = None, waits: tuple[int, ...] 
     """GET with retries on transient failures (redirect loops, network errors, 429, 5xx)."""
     for attempt in range(len(waits) + 1):
         try:
-            # requests.get opens a new session each time, so no cookie is kept between attempts
-            resp = requests.get(url, params=params, headers=HEADERS, timeout=30)
+            resp = SESSION.get(url, params=params, timeout=30)
             resp.raise_for_status()
             return resp
         except requests.RequestException as exc:
@@ -166,7 +169,12 @@ def fetch_page_info(url: str) -> tuple[str | None, list[str]]:
 
 
 def fetch_page(page: int = 0) -> BeautifulSoup:
-    params = {**PARAMS, "page": page}
+    # arcom.fr caches each listing page separately for 6 hours. Mixing cached and fresh pages
+    # drops decisions at page boundaries, so a unique parameter forces a fresh version.
+    params = {**PARAMS, "_": int(time.time())}
+    # "page=0" redirects to itself forever (since December 2026): omit it for the first page
+    if page:
+        params["page"] = page
     resp = get_with_retry(BASE_URL, params=params)
     return BeautifulSoup(resp.text, "html.parser")
 
@@ -276,13 +284,14 @@ def scrape_all() -> list[dict]:
     total_pages = get_total_pages(soup0)
     print(f"  → {total_pages} page(s) detected")
 
-    all_decisions = parse_decisions(soup0)
-
+    # Fetch every listing page before the (slow) decision pages, so the listing can't shift meanwhile
+    soups = [soup0]
     for page in range(1, total_pages):
         print(f"Fetching page {page}…")
         time.sleep(1)
-        soup = fetch_page(page)
-        all_decisions.extend(parse_decisions(soup))
+        soups.append(fetch_page(page))
+
+    all_decisions = [d for soup in soups for d in parse_decisions(soup)]
 
     # Deduplicate by (date, channel, title)
     seen = set()
