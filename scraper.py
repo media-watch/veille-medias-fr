@@ -5,6 +5,7 @@ Fetches all pages from arcom.fr and updates decisions.json.
 """
 
 import json
+import os
 import re
 import time
 from datetime import date, datetime
@@ -300,6 +301,29 @@ def scrape_all() -> list[dict]:
     return unique
 
 
+def check_no_drop(decisions: list[dict]) -> None:
+    """Abort before overwriting anything if fewer decisions were found than last time.
+
+    Known decisions that disappeared without lowering the total are only reported as a warning.
+    Set ACCEPTER_BAISSE=true to accept a legitimate drop (e.g. decision withdrawn by Arcom).
+    """
+    if not OUTPUT_FILE.exists():
+        return
+    previous = json.loads(OUTPUT_FILE.read_text(encoding="utf-8"))["decisions"]
+    found = {(d["url"], d["channel"]) for d in decisions}
+    missing = [d for d in previous if (d["url"], d["channel"]) not in found]
+    for d in missing:
+        # "::warning::" is displayed as an annotation on the GitHub Actions run page
+        print(f"::warning::Décision disparue : {d['date']} | {d['channel']} | {d['title']} | {d['url']}")
+
+    if len(decisions) < len(previous):
+        message = f"{len(decisions)} décisions trouvées contre {len(previous)} précédemment"
+        if os.environ.get("ACCEPTER_BAISSE") == "true":
+            print(f"Baisse acceptée manuellement : {message}.")
+            return
+        raise SystemExit(f"ERREUR : {message}. Données non écrasées.")
+
+
 def main():
     print("=== Arcom scraper — chaînes d'info en continu ===")
     decisions = scrape_all()
@@ -313,6 +337,8 @@ def main():
         channels[d["channel"]] += 1
     for ch, n in sorted(channels.items()):
         print(f"  {ch}: {n}")
+
+    check_no_drop(decisions)
 
     output = {
         "last_updated": date.today().isoformat(),

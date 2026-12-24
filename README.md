@@ -23,6 +23,7 @@ Un workflow GitHub Actions tourne chaque lundi à 6h UTC :
 - `scraper.py` récupère les nouvelles décisions Arcom
 - `scraper_cdjm.py` récupère les nouveaux avis CDJM
 - Les données sont injectées dans `index.html` et committées si elles ont changé
+- Si le nombre de décisions Arcom baisse, le job échoue et les données en ligne sont conservées. Pour accepter une baisse légitime : lancer le workflow manuellement en cochant `accepter_baisse`
 
 ## Structure
 
