@@ -123,11 +123,33 @@ def parse_date(raw: str) -> str | None:
     return None
 
 
+def get_with_retry(url: str, params: dict | None = None, waits: tuple[int, ...] = (10, 30, 60)) -> requests.Response:
+    """GET with retries on transient failures (redirect loops, network errors, 429, 5xx)."""
+    for attempt in range(len(waits) + 1):
+        try:
+            # requests.get opens a new session each time, so no cookie is kept between attempts
+            resp = requests.get(url, params=params, headers=HEADERS, timeout=30)
+            resp.raise_for_status()
+            return resp
+        except requests.RequestException as exc:
+            print(f"  ! Tentative {attempt + 1}/{len(waits) + 1} échouée : {type(exc).__name__}: {exc}")
+            if isinstance(exc, requests.TooManyRedirects) and exc.response is not None:
+                print(f"    Boucle de redirection : HTTP {exc.response.status_code} {exc.response.url}"
+                      f" → {exc.response.headers.get('Location')}")
+            permanent = (
+                isinstance(exc, requests.HTTPError)
+                and exc.response.status_code < 500
+                and exc.response.status_code != 429
+            )
+            if permanent or attempt == len(waits):
+                raise
+            time.sleep(waits[attempt])
+
+
 def fetch_page_info(url: str) -> tuple[str | None, list[str]]:
     """Fetch publication date and channel mentions from an individual decision page."""
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=30)
-        resp.raise_for_status()
+        resp = get_with_retry(url, waits=(5,))
         soup = BeautifulSoup(resp.text, "html.parser")
         pub_date = None
         for tag in soup.find_all(string=re.compile(r"Publié\s+le", re.I)):
@@ -137,15 +159,14 @@ def fetch_page_info(url: str) -> tuple[str | None, list[str]]:
                 break
         channels = detect_channels(soup.get_text())
         return pub_date, channels
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"  ! Page de décision ignorée : {url} ({type(exc).__name__})")
     return None, []
 
 
 def fetch_page(page: int = 0) -> BeautifulSoup:
     params = {**PARAMS, "page": page}
-    resp = requests.get(BASE_URL, params=params, headers=HEADERS, timeout=30)
-    resp.raise_for_status()
+    resp = get_with_retry(BASE_URL, params=params)
     return BeautifulSoup(resp.text, "html.parser")
 
 
